@@ -124,7 +124,10 @@ def _rsi(c: pd.Series, n=14) -> pd.Series:
 
 
 def technicals(symbol: str) -> dict:
-    h = yf.Ticker(f"{symbol}.NS").history(period="2y", auto_adjust=True).dropna(subset=["Close"])
+    import upstox
+    h = upstox.candles(symbol, 730)  # Upstox first (split/bonus-adjusted, official feed); Yahoo is the fallback
+    if h is None or len(h) < 60:
+        h = yf.Ticker(f"{symbol}.NS").history(period="2y", auto_adjust=True).dropna(subset=["Close"])
     if len(h) < 60:
         raise ValueError("Not enough price history for technical indicators.")
     c, hi, lo = h.Close, h.High, h.Low

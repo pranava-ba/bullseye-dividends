@@ -9,6 +9,8 @@ st.title("🏠 Overview")
 st.caption("Every dividend fact in one table. Pick a universe, sort by any column, then open a stock for the full story.")
 
 GREEN, RED, AMBER, GREY = "46,160,67", "218,54,51", "210,153,34", "128,128,128"
+BLUE = "56,132,255"
+NA = "⚠ n/a"
 CALL_COLOR = {"Strong Buy": GREEN, "Buy": GREEN, "Strong": GREEN, "Good": GREEN, "Neutral": GREY, "Mixed": AMBER,
               "Sell": RED, "Strong Sell": RED, "Weak": RED}
 BAND_COLOR = {"High": GREEN, "Medium": AMBER, "Low": GREY}
@@ -148,6 +150,9 @@ if deep:
     cols += ["fund_score", "fund_call", "tech_call"]
 t = v[cols].copy()
 t["band"] = t.band.map(D.BAND_LABEL)
+t["sector"] = t.sector.replace("", NA).fillna(NA)
+# where each fundamentals cell came from: Yahoo (plain), NSE (blue tint), neither (red tint + "n/a")
+SRC = {"sector": "sector_src", "book_value": "bv_src", "pb": "bv_src", "pe": "pe_src"}
 
 
 def style(sub: pd.DataFrame) -> pd.DataFrame:
@@ -166,6 +171,12 @@ def style(sub: pd.DataFrame) -> pd.DataFrame:
             s.at[i, "pb"] = bg(GREEN, 0.3)
         if r.pe == r.pe and r.pe and 0 < r.pe < 15:
             s.at[i, "pe"] = bg(GREEN, 0.3)
+        for c, sc in SRC.items():
+            src = str(r.get(sc, "Yahoo"))
+            if src == "unavailable":
+                s.at[i, c] = bg(RED, 0.18) + "; font-style: italic"
+            elif src.startswith("NSE"):
+                s.at[i, c] = bg(BLUE, 0.25)
         if deep:
             for c in ("fund_call", "tech_call"):
                 if r.get(c) in CALL_COLOR:
@@ -177,7 +188,7 @@ fmt = {"price": "₹{:,.2f}", "face_value": "₹{:,.0f}", "book_value": "₹{:,.
        "ttm_dps": "₹{:,.2f}", "yield_pct": "{:.2f}%", "last_fy_dps": "₹{:,.2f}", "pct_fv": "{:,.0f}%",
        "yoy_pct": "{:+.1f}%", "cagr5": "{:+.1f}%", "streak": "{:.0f} FYs", "paid_last5": "{:.0f} / 5",
        "last_ex": "{:%d %b %Y}"}
-sty = t.style.apply(style, axis=None).format(fmt, na_rep="–")
+sty = t.style.apply(style, axis=None).format(fmt, na_rep="–").format(fmt, na_rep=NA, subset=["book_value", "pb", "pe"])
 labels = {"symbol": "Symbol", "company": "Company", "sector": "Sector", "price": "Price (LTP)", "face_value": "Face value",
           "book_value": "Book value", "pb": "P/B", "pe": "P/E", "ttm_dps": "Dividend 12m", "yield_pct": "Yield",
           "band": "Band", "last_fy_dps": "Last FY dividend", "pct_fv": "% of face value", "yoy_pct": "YoY",
@@ -193,6 +204,8 @@ event = st.dataframe(sty, hide_index=True, use_container_width=True, height=min(
                      column_config=cc, on_select="rerun", selection_mode="single-row", key="ov_table")
 st.caption("🟢 yield > 8% · 🟡 6-8% · ⚪ below 6% | green/red cells = rising/cut dividend | P/B < 1 and P/E < 15 shaded green | "
            "Click a row's left edge to select it.")
+st.caption("Fundamentals source: plain = Yahoo Finance · 🟦 blue = filled from NSE (index file, or the last annual filing, "
+           "so it can lag) · 🟥 red **⚠ n/a** = not available from Yahoo or NSE (typical for REITs/InvITs and some banks).")
 
 sel = event.selection.rows if event and event.selection else []
 if sel:

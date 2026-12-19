@@ -73,6 +73,8 @@ def all_symbols() -> pd.DataFrame:
 def overview(symbols: tuple[str, ...], deep: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(rows that loaded, failures with a reason for each)."""
     import time
+    import upstox
+    upstox.prefetch(symbols)  # one bulk request fills every price; also the tie-breaker when sources disagree
     fv = dict(zip(all_symbols().symbol, all_symbols().face_value))
 
     def one(sym):

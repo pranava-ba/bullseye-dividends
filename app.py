@@ -1,7 +1,17 @@
 """Entry point:  streamlit run app.py"""
+import os
+
 import streamlit as st
 
-import svc
+# Upstox token: Streamlit Cloud -> app Settings > Secrets  (UPSTOX_ACCESS_TOKEN = "..."); never stored in the repo
+try:
+    if "UPSTOX_ACCESS_TOKEN" in st.secrets:
+        os.environ["UPSTOX_ACCESS_TOKEN"] = st.secrets["UPSTOX_ACCESS_TOKEN"]
+except Exception:  # noqa: BLE001  (no secrets file locally: fine)
+    pass
+
+import svc  # noqa: E402
+import upstox  # noqa: E402
 
 st.set_page_config(page_title="Bullseye - Dividends & 7-Step Analysis", page_icon="🎯", layout="wide")
 
@@ -32,7 +42,7 @@ st.sidebar.selectbox("Stock", options, key="symbol",
                      help=f"All {len(options):,} NSE-listed equities. Click and type to search by ticker or name.")
 st.sidebar.caption("Used by the **Dividends** and **7-Step Analysis** pages.")
 st.sidebar.divider()
-st.sidebar.caption("Data: NSE corporate actions (dividends, splits, bonus, face value) and Yahoo Finance "
+st.sidebar.caption("Data: NSE corporate actions (dividends, splits, bonus, face value), Upstox (prices, candles) and Yahoo Finance "
                    "(prices, book value, statements). Prices can lag ~15 min.")
 
 pg = st.navigation([

@@ -96,13 +96,13 @@ def corporate_actions(symbol: str) -> pd.DataFrame:
     Columns: ex_date, kind (Dividend/Bonus/Split/Other), sub_kind, amount,
              ratio_txt, ratio_new, ratio_old, face_val, subject
     """
-    url = ("https://www.nseindia.com/api/corporates-corporateActions"
-           f"?index=equities&symbol={symbol}&from_date=01-01-1990"
-           f"&to_date={date.today().strftime('%d-%m-%Y')}")
+    url = "https://www.nseindia.com/api/corporates-corporateActions"
+    params = {"index": "equities", "symbol": symbol, "from_date": "01-01-1990",
+              "to_date": date.today().strftime("%d-%m-%Y")}  # params: symbols like M&M need URL-encoding
     last = None
     for _ in range(2):
         try:
-            r = _nse().get(url, timeout=30)
+            r = _nse().get(url, params=params, timeout=30)
             r.raise_for_status()
             raw = r.json()
             break
@@ -168,6 +168,28 @@ def yf_splits(symbol: str) -> pd.Series:
     return s
 
 
+def reconcile_price(symbol: str, yahoo_price) -> float | None:
+    """Price to show.  When sources disagree, Upstox wins: Upstox's live price first, then (Yahoo vs NSE's official
+    close) -- Yahoo's quote can be stale on illiquid names/REITs (BIRET carried a 2024 price), so Yahoo is kept only
+    when within 4% of NSE's close."""
+    import upstox
+    up = upstox.last_price(symbol)
+    if up:
+        return up
+    ref = bhavcopy().get(symbol)
+    try:
+        yp = float(yahoo_price) if yahoo_price is not None else None
+    except (TypeError, ValueError):
+        yp = None
+    if yp is not None and yp != yp:
+        yp = None
+    if ref is None:
+        return yp
+    if yp is None or abs(yp / ref["close"] - 1) > 0.04:
+        return ref["close"]
+    return yp
+
+
 def quote(symbol: str) -> dict:
     """Current price (LTP / last close), book value and a few identity fields."""
     t = yf_ticker(symbol)
@@ -181,6 +203,7 @@ def quote(symbol: str) -> dict:
             price = float(t.fast_info["last_price"])
         except Exception:  # noqa: BLE001
             price = None
+    price = reconcile_price(symbol, price)
     return dict(
         name=info.get("longName") or info.get("shortName") or symbol,
         sector=info.get("sector"), industry=info.get("industry"),
@@ -225,6 +248,8 @@ def dividend_table(ca: pd.DataFrame, yf_div: pd.Series) -> pd.DataFrame:
     d.loc[pct_based & (pct > 0), "amount"] = pct * d.fv_then / 100
     fac = adjustment_factors(ca, d.ex_date)
     d["adj_amount"] = d.amount / fac
+    if yf_div is None or yf_div.empty:
+        yf_div = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
     for i, r in d[d.amount.isna() | (d.amount <= 0)].iterrows():
         near = yf_div[(yf_div.index >= r.ex_date - pd.Timedelta(days=5)) &
                       (yf_div.index <= r.ex_date + pd.Timedelta(days=5))]
@@ -233,6 +258,28 @@ def dividend_table(ca: pd.DataFrame, yf_div: pd.Series) -> pd.DataFrame:
             d.at[i, "amount"] = float(near.sum()) * fac[i]
             d.at[i, "source"] = "yfinance"
     d = d.dropna(subset=["amount"])
+    if len(yf_div):  # NSE's text occasionally has the wrong amount (NTPC Feb-2024: 2.25 vs the declared 3.25): Yahoo arbitrates
+        for i, r in d[d.source == "NSE"].iterrows():
+            near = yf_div[(yf_div.index >= r.ex_date - pd.Timedelta(days=5)) & (yf_div.index <= r.ex_date + pd.Timedelta(days=5))]
+            others = d[(d.index != i) & ((d.ex_date - r.ex_date).abs() <= pd.Timedelta(days=5))]
+            if len(near) and others.empty and fac.get(i, 1.0) == 1.0 and abs(float(near.sum()) - r.adj_amount) > max(0.05 * float(near.sum()), 0.02):
+                f_ = r.amount / r.adj_amount if r.adj_amount else 1.0
+                d.at[i, "adj_amount"] = float(near.sum())
+                d.at[i, "amount"] = float(near.sum()) * f_
+                d.at[i, "source"] = "yfinance (NSE text differed)"
+    if len(yf_div):  # payouts Yahoo has that NSE's records lack (e.g. NTPC's extra FY23 interim)
+        have = list(d.ex_date)
+        extra = []
+        for dt_, v_ in yf_div.items():
+            if v_ > 0 and not any(abs((dt_ - h).days) <= 5 for h in have):
+                f_ = float(adjustment_factors(ca, pd.Series([dt_])).iloc[0])
+                prior = d[d.ex_date <= dt_]
+                fvt = prior.fv_then.iloc[-1] if len(prior) else np.nan
+                extra.append({"ex_date": dt_, "kind": "Dividend", "sub_kind": "Regular", "amount": float(v_) * f_,
+                              "adj_amount": float(v_), "face_val": np.nan, "fv_then": fvt, "source": "yfinance",
+                              "subject": "Not in NSE records; amount from Yahoo Finance"})
+        if extra:
+            d = pd.concat([d, pd.DataFrame(extra)], ignore_index=True).sort_values("ex_date")
     d["fy"] = d.ex_date.map(fiscal_year)
     d["fy_label"] = d.fy.map(fy_label)
     d["pct_of_fv"] = d.amount / d.fv_then * 100
@@ -443,6 +490,70 @@ def bhavcopy() -> dict:
     return out
 
 
+_sector_map: dict | None = None
+
+
+def sector_map() -> dict:
+    """symbol -> NSE industry, from the Nifty 500 constituents file."""
+    global _sector_map
+    if _sector_map is None:
+        try:
+            r = requests.get("https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
+                             headers={"User-Agent": _UA}, timeout=30)
+            r.raise_for_status()
+            df = pd.read_csv(io.StringIO(r.text))
+            _sector_map = dict(zip(df["Symbol"].str.strip(), df["Industry"].str.strip()))
+        except Exception:  # noqa: BLE001
+            return {}
+    return _sector_map
+
+
+def nse_fundamentals(symbol: str) -> dict:
+    """Book value/share and EPS from the latest annual result NSE holds (XBRL), adjusted for later splits/bonus.
+
+    Returns {} when NSE has nothing usable. Figures are as of the filing (`fy`), so they lag Yahoo.
+    """
+    try:
+        r = _nse().get("https://www.nseindia.com/api/corporates-financial-results",
+                       params={"index": "equities", "symbol": symbol, "period": "Annual"}, timeout=20)
+        rows = [x for x in r.json() if x.get("xbrl")]
+        rows.sort(key=lambda x: (pd.to_datetime(x["toDate"], format="%d-%b-%Y", errors="coerce"),
+                                 x.get("consolidated") == "Consolidated"), reverse=True)
+        for x in rows[:2]:
+            t = requests.get(x["xbrl"], headers={"User-Agent": _UA}, timeout=30).text
+
+            def tag(name: str, *ctxs: str):
+                for ctx in ctxs:
+                    m = re.search(rf'<[\w-]+:{name}\s+contextRef="{ctx}"[^>]*>\s*(-?[\d.]+)\s*<', t)
+                    if m:
+                        return float(m.group(1))
+                return None
+            eq = tag("EquityAttributableToOwnersOfParent", "OneI") or tag("Equity", "OneI")
+            if not eq:  # banks: capital + reserves and surplus
+                cap_, res_ = tag("Capital", "OneI"), tag("ReservesAndSurplus", "OneI")
+                eq = cap_ + res_ if cap_ and res_ else None
+            cap = tag("PaidUpValueOfEquityShareCapital", "OneD", "FourD") or tag("EquityShareCapital", "OneI")
+            fv = tag("FaceValueOfEquityShareCapital", "OneD", "FourD")
+            eps = next((v_ for n_ in ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+                                      "BasicEarningsLossPerShareFromContinuingOperations",
+                                      "BasicEarningsPerShareAfterExtraordinaryItems",
+                                      "BasicEarningsPerShareBeforeExtraordinaryItems")
+                        if (v_ := tag(n_, "FourD")) is not None), None)
+            if not (eq and cap and fv):
+                continue
+            end = pd.to_datetime(x["toDate"], format="%d-%b-%Y")
+            try:  # shares have changed since the filing: put per-share figures on today's basis
+                ca = corporate_actions(symbol)
+                f = float(adjustment_factors(ca, pd.Series([end + pd.Timedelta(days=1)])).iloc[0])
+            except Exception:  # noqa: BLE001
+                f = 1.0
+            return {"bv": eq / (cap / fv) / f, "eps": eps / f if eps else None,
+                    "fy": f"FY{str(end.year)[2:]}"}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
 def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) -> dict | None:
     """One overview row. yfinance only (dividends are split/bonus-adjusted, so they match today's price)."""
     t = yf_ticker(symbol)
@@ -471,23 +582,13 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
         except Exception as e:  # noqa: BLE001
             price = None
             errs.append(str(e))
-    if not price or price != price:  # last resort: NSE's own end-of-day file
-        bc = bhavcopy().get(symbol)
-        if bc:
-            price = bc["close"]
-        elif any(_rate_limited(m) for m in errs):
+    price = reconcile_price(symbol, price)  # also replaces a stale Yahoo quote with NSE's official close
+    if not price or price != price:
+        if any(_rate_limited(m) for m in errs):
             raise RuntimeError("429 Yahoo Finance rate-limited the request")
-        else:
-            raise LookupError(
-                "Not in NSE's latest end-of-day file and no Yahoo price: delisted, suspended, "
-                "or no trades in the last session")
-    if d.empty:  # Yahoo empty or throttled: fall back to NSE's own dividend records (split/bonus-adjusted)
-        try:
-            dt = dividend_table(corporate_actions(symbol), pd.Series(dtype=float))
-            if len(dt):
-                d = dt.groupby("ex_date").adj_amount.sum().sort_index()
-        except Exception:  # noqa: BLE001
-            pass
+        raise LookupError(
+            "Not in NSE's latest end-of-day file and no Yahoo price: delisted, suspended, "
+            "or no trades in the last session")
     today, cur = pd.Timestamp.today().normalize(), current_fy()
     per_fy = d.groupby(d.index.map(fiscal_year)).agg(["sum", "count"]) if len(d) else pd.DataFrame(columns=["sum", "count"])
     g = lambda y, c="sum": float(per_fy[c].get(y, 0.0))  # noqa: E731
@@ -504,9 +605,26 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
     except Exception:  # noqa: BLE001
         spl = pd.Series(dtype=float)
     fv = face_value if face_value == face_value else np.nan
+    sector, sector_src = info.get("sector") or "", "Yahoo"
+    if not sector:
+        sector, sector_src = sector_map().get(symbol, ""), "NSE index file"
+        if not sector:
+            sector_src = "unavailable"
+    bv, pb, pe = info.get("bookValue"), info.get("priceToBook"), info.get("trailingPE")
+    bv_src = pe_src = "Yahoo"
+    if not bv or not pe:  # Yahoo has none (or throttled): use NSE's latest annual filing
+        nf = nse_fundamentals(symbol)
+        if not bv:
+            bv = nf.get("bv")
+            pb = float(price) / bv if bv and bv > 0 else None
+            bv_src = f"NSE {nf['fy']} filing" if bv else "unavailable"
+        if not pe:
+            eps = nf.get("eps")
+            pe = float(price) / eps if eps and eps > 0 else None
+            pe_src = f"NSE {nf['fy']} filing" if pe else "unavailable"
     row = dict(
-        symbol=symbol, sector=info.get("sector") or "", price=float(price), face_value=fv,
-        book_value=info.get("bookValue"), pb=info.get("priceToBook"), pe=info.get("trailingPE"),
+        symbol=symbol, sector=sector, price=float(price), face_value=fv,
+        book_value=bv, pb=pb, pe=pe, sector_src=sector_src, bv_src=bv_src, pe_src=pe_src,
         ttm_dps=ttm, yield_pct=ttm / price * 100, last_fy_dps=last,
         pct_fv=(last / fv * 100) if fv == fv and fv else np.nan, yoy_pct=yoy, cagr5=cagr5,
         paid_last5=sum(1 for y in range(cur - 5, cur) if g(y) > 0), streak=streak,
