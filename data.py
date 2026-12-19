@@ -1,0 +1,384 @@
+"""Data layer: NSE corporate actions + yfinance prices/fundamentals.
+
+All public functions are plain (no Streamlit) so they can be tested from a shell.
+Streamlit caching is applied in the page modules.
+"""
+from __future__ import annotations
+
+import io
+import re
+from datetime import date
+
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+_session: requests.Session | None = None
+
+
+def _nse() -> requests.Session:
+    global _session
+    if _session is None:
+        s = requests.Session()
+        s.headers.update({"User-Agent": _UA, "Accept": "application/json",
+                          "Referer": "https://www.nseindia.com/"})
+        try:  # primes cookies; NSE answers 403 on some pages but still sets them
+            s.get("https://www.nseindia.com/companies-listing/corporate-filings-actions", timeout=15)
+        except requests.RequestException:
+            pass
+        _session = s
+    return _session
+
+
+# ----------------------------------------------------------------- helpers
+def fiscal_year(d: pd.Timestamp) -> int:
+    """Indian FY starts 1 April: ex-date Apr-2025..Mar-2026 -> 2025."""
+    return d.year if d.month >= 4 else d.year - 1
+
+
+def fy_label(start: int) -> str:
+    return f"FY{start}-{str(start + 1)[2:]}"
+
+
+def current_fy() -> int:
+    return fiscal_year(pd.Timestamp.today())
+
+
+# ------------------------------------------------------ NSE corporate actions
+_AMT = re.compile(r"\b(?:rs|re|inr)\.?\s*([\d]+(?:\.\d+)?)", re.I)
+_PCT = re.compile(r"([\d]+(?:\.\d+)?)\s*%")
+_BONUS = re.compile(r"bonus\s*(?:issue)?\s*(?:of)?\s*(\d+)\s*:\s*(\d+)", re.I)
+_IS_DIV = re.compile(r"\bdiv(?!ision)", re.I)
+_SPLIT = re.compile(r"from\s*(?:rs|re)\.?\s*([\d.]+).*?to\s*(?:rs|re)\.?\s*([\d.]+)", re.I)
+
+
+def _div_kind(s: str) -> str:
+    low = s.lower()
+    special = "special" in low or "spl" in low
+    interim = "interim" in low or "int div" in low
+    final = "final" in low or "fin div" in low or "agm" in low or "annual general" in low
+    if special and (final or interim):
+        return "Final + Special" if final else "Interim + Special"
+    if special:
+        return "Special"
+    if interim:
+        return "Interim"
+    if final:
+        return "Final"
+    return "Regular"
+
+
+def _div_amount(subject: str, face_val: float) -> float:
+    """Rupees per share declared in an NSE subject line (NaN if unparseable)."""
+    s = re.sub(r"(?:\band\s+)?bonus\s*(?:issue)?\s*\d+\s*:\s*\d+", " ", subject, flags=re.I)
+    s = re.split(r"\band\s+rights\b", s, flags=re.I)[0]
+    s = re.split(r"\(?\s*including\b", s, flags=re.I)[0]
+    s = re.sub(r"purpose revised", "", s, flags=re.I)
+    s = s.replace("Rs#", "Rs ").replace("Rs.", "Rs ")
+    amts = [float(x) for x in _AMT.findall(s)]
+    if not amts:  # "Interim Dividend 3 Per Share"
+        amts = [float(x) for x in re.findall(r"([\d]+(?:\.\d+)?)\s*(?:/-)?\s*p(?:er|r)\s*sh", s, flags=re.I)]
+    if amts:
+        return float(sum(amts))
+    pcts = [float(x) for x in _PCT.findall(s)]
+    if pcts and face_val:  # "Dividend - 250%" == 250% of face value
+        return float(sum(pcts)) * face_val / 100.0
+    return float("nan")
+
+
+def corporate_actions(symbol: str) -> pd.DataFrame:
+    """All NSE corporate actions for a symbol, classified.
+
+    Columns: ex_date, kind (Dividend/Bonus/Split/Other), sub_kind, amount,
+             ratio_txt, ratio_new, ratio_old, face_val, subject
+    """
+    url = ("https://www.nseindia.com/api/corporates-corporateActions"
+           f"?index=equities&symbol={symbol}&from_date=01-01-1990"
+           f"&to_date={date.today().strftime('%d-%m-%Y')}")
+    last = None
+    for _ in range(2):
+        try:
+            r = _nse().get(url, timeout=30)
+            r.raise_for_status()
+            raw = r.json()
+            break
+        except Exception as e:  # noqa: BLE001
+            last = e
+            globals()["_session"] = None  # rebuild cookies once
+    else:
+        raise RuntimeError(f"NSE corporate-actions request failed: {last}")
+
+    rows = []
+    for x in raw:
+        ex = pd.to_datetime(x.get("exDate"), format="%d-%b-%Y", errors="coerce")
+        if pd.isna(ex):
+            continue
+        subj = " ".join(str(x.get("subject", "")).split())
+        fv = pd.to_numeric(x.get("faceVal"), errors="coerce")
+        fv = float(fv) if pd.notna(fv) else float("nan")
+        low = subj.lower()
+        base = dict(ex_date=ex, face_val=fv, subject=subj, amount=np.nan, sub_kind="",
+                    ratio_txt="", ratio_new=np.nan, ratio_old=np.nan)
+        if _IS_DIV.search(subj):
+            amt = _div_amount(subj, fv)
+            rows.append({**base, "kind": "Dividend", "sub_kind": _div_kind(subj), "amount": amt})
+        m = _BONUS.search(subj)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            rows.append({**base, "kind": "Bonus", "sub_kind": "Bonus", "amount": np.nan,
+                         "ratio_new": a, "ratio_old": b, "ratio_txt": f"{a}:{b}"})
+        m = _SPLIT.search(subj)
+        if m and ("split" in low or "sub-division" in low or "sub division" in low):
+            old, new = float(m.group(1)), float(m.group(2))
+            if new > 0:
+                n = old / new
+                rows.append({**base, "kind": "Split", "sub_kind": "Split",
+                             "ratio_new": n, "ratio_old": 1, "ratio_txt": f"1:{n:g}  (FV Rs {old:g} -> Rs {new:g})"})
+        if not (_IS_DIV.search(subj) or _BONUS.search(subj) or "split" in low or "sub-division" in low):
+            rows.append({**base, "kind": "Other", "sub_kind": subj.split("-")[0].strip()[:30]})
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return pd.DataFrame(columns=["ex_date", "kind", "sub_kind", "amount", "ratio_txt",
+                                     "ratio_new", "ratio_old", "face_val", "subject"])
+    return df.sort_values("ex_date").reset_index(drop=True)
+
+
+# ------------------------------------------------------------ yfinance pieces
+def yf_ticker(symbol: str) -> yf.Ticker:
+    return yf.Ticker(f"{symbol}.NS")
+
+
+def yf_dividends(symbol: str) -> pd.Series:
+    s = yf_ticker(symbol).dividends
+    if s.empty:
+        return s
+    s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
+    return s
+
+
+def yf_splits(symbol: str) -> pd.Series:
+    s = yf_ticker(symbol).splits
+    if s.empty:
+        return s
+    s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
+    return s
+
+
+def quote(symbol: str) -> dict:
+    """Current price (LTP / last close), book value and a few identity fields."""
+    t = yf_ticker(symbol)
+    try:
+        info = t.info or {}
+    except Exception:  # noqa: BLE001
+        info = {}
+    price = info.get("currentPrice") or info.get("regularMarketPrice")
+    if not price:
+        try:
+            price = float(t.fast_info["last_price"])
+        except Exception:  # noqa: BLE001
+            price = None
+    return dict(
+        name=info.get("longName") or info.get("shortName") or symbol,
+        sector=info.get("sector"), industry=info.get("industry"),
+        price=price, prev_close=info.get("previousClose"),
+        book_value=info.get("bookValue"), pb=info.get("priceToBook"),
+        pe=info.get("trailingPE"), mcap=info.get("marketCap"),
+        w52_hi=info.get("fiftyTwoWeekHigh"), w52_lo=info.get("fiftyTwoWeekLow"),
+        currency=info.get("currency", "INR"),
+    )
+
+
+# ----------------------------------------------------- dividend analytics
+def adjustment_factors(ca: pd.DataFrame, dates: pd.Series) -> pd.Series:
+    """Cumulative split/bonus factor still to come after each date.
+
+    A dividend declared before a 1:1 bonus (factor 2) is worth half per
+    *today's* share.  Same convention Yahoo/Google use for back-adjusting.
+    """
+    ev = ca[ca.kind.isin(["Split", "Bonus"])]
+    f = []
+    for d in dates:
+        later = ev[ev.ex_date >= d]
+        k = 1.0
+        for r in later.itertuples():
+            k *= r.ratio_new if r.kind == "Split" else (r.ratio_new + r.ratio_old) / r.ratio_old
+        f.append(k)
+    return pd.Series(f, index=dates.index)
+
+
+def dividend_table(ca: pd.DataFrame, yf_div: pd.Series) -> pd.DataFrame:
+    """NSE dividends, with yfinance amounts filling unparseable rows."""
+    d = ca[ca.kind == "Dividend"].copy()
+    if d.empty:
+        return d
+    d["source"] = "NSE"
+    # NSE's faceVal is today's face value; undo later face-value splits to get the one in force then
+    sp = ca[ca.kind == "Split"]
+    d["fv_then"] = [fv * float(np.prod(sp[sp.ex_date >= dt].ratio_new)) if fv == fv else np.nan
+                    for dt, fv in zip(d.ex_date, d.face_val)]
+    pct = d.subject.map(lambda x: sum(float(v) for v in _PCT.findall(x)))
+    pct_based = d.amount.isna() | (~d.subject.map(lambda x: bool(_AMT.search(x))) & (pct > 0))
+    d.loc[pct_based & (pct > 0), "amount"] = pct * d.fv_then / 100
+    fac = adjustment_factors(ca, d.ex_date)
+    d["adj_amount"] = d.amount / fac
+    for i, r in d[d.amount.isna() | (d.amount <= 0)].iterrows():
+        near = yf_div[(yf_div.index >= r.ex_date - pd.Timedelta(days=5)) &
+                      (yf_div.index <= r.ex_date + pd.Timedelta(days=5))]
+        if len(near):  # yfinance is already adjusted: derive the declared amount from it
+            d.at[i, "adj_amount"] = float(near.sum())
+            d.at[i, "amount"] = float(near.sum()) * fac[i]
+            d.at[i, "source"] = "yfinance"
+    d = d.dropna(subset=["amount"])
+    d["fy"] = d.ex_date.map(fiscal_year)
+    d["fy_label"] = d.fy.map(fy_label)
+    d["pct_of_fv"] = d.amount / d.fv_then * 100
+    return d.reset_index(drop=True)
+
+
+def fy_summary(div: pd.DataFrame) -> pd.DataFrame:
+    """One row per fiscal year, including years with no dividend (gaps)."""
+    if div.empty:
+        return pd.DataFrame()
+    first, last = int(div.fy.min()), current_fy()
+    g = div.groupby("fy").agg(payouts=("amount", "size"), dps=("amount", "sum"),
+                              dps_adj=("adj_amount", "sum"),
+                              face_val=("fv_then", "last"),
+                              types=("sub_kind", lambda s: ", ".join(dict.fromkeys(s))))
+    g = g.reindex(range(first, last + 1))
+    g["payouts"] = g.payouts.fillna(0).astype(int)
+    g["dps"] = g.dps.fillna(0.0)
+    g["dps_adj"] = g.dps_adj.fillna(0.0)
+    g["types"] = g.types.fillna("-")
+    g["face_val"] = g.face_val.ffill().bfill()
+    g["pct_of_fv"] = g.dps / g.face_val * 100
+    g["paid"] = g.payouts > 0
+    g["yoy_pct"] = g.dps_adj.pct_change().replace([np.inf, -np.inf], np.nan) * 100
+    g.loc[g.dps_adj.shift(1).fillna(0) == 0, "yoy_pct"] = np.nan
+    g["status"] = np.where(g.index == last, "in progress", "complete")
+    g.insert(0, "fy_label", [fy_label(i) for i in g.index])
+    return g
+
+
+def frequency_label(fs: pd.DataFrame) -> str:
+    done = fs[(fs.status == "complete") & fs.paid]
+    if done.empty:
+        return "n/a"
+    n = int(done.payouts.tail(3).median())
+    return {1: "Annual", 2: "Semi-annual / Interim + Final", 3: "Three payouts a year",
+            4: "Quarterly"}.get(n, f"{n} payouts a year")
+
+
+def consistency(fs: pd.DataFrame) -> dict:
+    done = fs[fs.status == "complete"]
+    if done.empty:
+        return dict(years=0, paid=0, streak=0, gaps=[], pct=np.nan, growth_years=0, cagr=np.nan)
+    streak = 0
+    for p in reversed(done.paid.tolist()):
+        if not p:
+            break
+        streak += 1
+    gaps = [r.fy_label for r in done.itertuples() if not r.paid and r.Index > done[done.paid].index.min()]
+    growth = int((done.yoy_pct > 0).sum())
+    paid_years = done[done.paid]
+    cagr = np.nan
+    if len(paid_years) >= 2 and paid_years.dps_adj.iloc[0] > 0:
+        n = paid_years.index.max() - paid_years.index.min()
+        cagr = ((paid_years.dps_adj.iloc[-1] / paid_years.dps_adj.iloc[0]) ** (1 / n) - 1) * 100 if n else np.nan
+    return dict(years=len(done), paid=int(done.paid.sum()), streak=streak, gaps=gaps,
+                pct=done.paid.mean() * 100, growth_years=growth, cagr=cagr)
+
+
+def ttm_dividend(div: pd.DataFrame) -> float:
+    """Trailing-12-month dividend per *current* share (split/bonus-adjusted)."""
+    if div.empty:
+        return 0.0
+    cut = pd.Timestamp.today().normalize() - pd.Timedelta(days=365)
+    return float(div[div.ex_date > cut].adj_amount.sum())
+
+
+def yield_band(y: float) -> str:
+    """Handwritten note: >8% high, 6-8% medium, <6% low."""
+    if y is None or np.isnan(y):
+        return "n/a"
+    return "High" if y > 8 else "Medium" if y >= 6 else "Low"
+
+
+def period_start(label: str) -> pd.Timestamp | None:
+    today = pd.Timestamp.today().normalize()
+    return {"YTD": pd.Timestamp(today.year, 1, 1), "1Y": today - pd.DateOffset(years=1),
+            "3Y": today - pd.DateOffset(years=3), "5Y": today - pd.DateOffset(years=5),
+            "10Y": today - pd.DateOffset(years=10), "All": None}[label]
+
+
+def splits_and_bonus(ca: pd.DataFrame, yf_spl: pd.Series) -> tuple[pd.DataFrame, pd.DataFrame, bool, list]:
+    """(splits, bonuses, used_fallback, dates yfinance knows but NSE lacks).
+
+    NSE is the primary source. yfinance reports splits and bonuses together as a
+    'split ratio' with no label, so it is only used when NSE shows neither.
+    """
+    sp = ca[ca.kind == "Split"][["ex_date", "ratio_txt", "ratio_new", "ratio_old", "subject"]].reset_index(drop=True)
+    bo = ca[ca.kind == "Bonus"][["ex_date", "ratio_txt", "ratio_new", "ratio_old", "subject"]].reset_index(drop=True)
+    fallback = False
+    if sp.empty and bo.empty and len(yf_spl):
+        fallback = True
+        sp = pd.DataFrame({"ex_date": yf_spl.index,
+                           "ratio_txt": [f"{v:g}-for-1 (split or bonus, unclassified)" for v in yf_spl.values],
+                           "ratio_new": yf_spl.values, "ratio_old": 1, "subject": "yfinance"})
+    known = pd.concat([sp.ex_date, bo.ex_date]) if not fallback else pd.Series(dtype="datetime64[ns]")
+    nse_from = ca.ex_date.min() if len(ca) else pd.Timestamp.max
+    missing = [] if fallback else [d for d in yf_spl.index if d >= nse_from
+                                   and not ((known - d).abs() <= pd.Timedelta(days=4)).any()]
+    return sp, bo, fallback, missing
+
+
+# --------------------------------------------------------------- screener
+def index_universe(name: str) -> pd.DataFrame:
+    fn = {"Nifty 50": "nifty50", "Nifty Next 50": "niftynext50", "Nifty 100": "nifty100",
+          "Nifty 200": "nifty200", "Nifty 500": "nifty500"}[name]
+    r = requests.get(f"https://nsearchives.nseindia.com/content/indices/ind_{fn}list.csv",
+                     headers={"User-Agent": _UA}, timeout=20)
+    r.raise_for_status()
+    df = pd.read_csv(io.StringIO(r.text))
+    return df.rename(columns={"Company Name": "company", "Industry": "industry", "Symbol": "symbol"})[
+        ["symbol", "company", "industry"]]
+
+
+def screen_symbol(symbol: str) -> dict:
+    """Light-weight row for the screener (yfinance only, split-adjusted so the
+    trailing-12-month yield matches today's price)."""
+    d = yf_dividends(symbol)
+    try:
+        price = float(yf_ticker(symbol).fast_info["last_price"])
+    except Exception:  # noqa: BLE001
+        price = np.nan
+    today = pd.Timestamp.today().normalize()
+    ttm = float(d[d.index > today - pd.Timedelta(days=365)].sum()) if len(d) else 0.0
+    per_fy = d.groupby(d.index.map(fiscal_year)).sum() if len(d) else pd.Series(dtype=float)
+    cur = current_fy()
+    last5 = [cur - i for i in range(1, 6)]
+    paid5 = sum(1 for y in last5 if per_fy.get(y, 0) > 0)
+    last_fy, prev_fy = per_fy.get(cur - 1, 0.0), per_fy.get(cur - 2, 0.0)
+    yoy = (last_fy / prev_fy - 1) * 100 if prev_fy > 0 and last_fy > 0 else np.nan
+    return dict(symbol=symbol, price=price, ttm_dps=ttm,
+                yield_pct=(ttm / price * 100) if price and price == price else np.nan,
+                last_fy_dps=last_fy, yoy_pct=yoy, paid_last5=paid5,
+                last_ex=d.index.max() if len(d) else pd.NaT)
+
+
+# ----------------------------------------------------- global market strip
+MARKETS = {"NASDAQ": "^IXIC", "Dow Jones": "^DJI", "S&P 500": "^GSPC", "Bitcoin": "BTC-USD"}
+
+
+def market_strip() -> pd.DataFrame:
+    out = []
+    for name, tk in MARKETS.items():
+        try:
+            h = yf.Ticker(tk).history(period="5d")["Close"].dropna()
+            out.append(dict(name=name, last=float(h.iloc[-1]), chg=float(h.iloc[-1] / h.iloc[-2] - 1) * 100))
+        except Exception:  # noqa: BLE001
+            out.append(dict(name=name, last=np.nan, chg=np.nan))
+    return pd.DataFrame(out)
