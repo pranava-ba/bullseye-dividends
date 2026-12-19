@@ -406,26 +406,81 @@ def _tags(r: dict) -> str:
     return "  ".join(t)
 
 
+def _rate_limited(msg: str) -> bool:
+    low = msg.lower()
+    return "too many requests" in low or "429" in low or "rate limit" in low or "rate-limit" in low
+
+
+_bhav: dict | None = None
+
+
+def bhavcopy() -> dict:
+    """symbol -> {close, series, date} from NSE's latest full end-of-day file (one request, ~2,900 rows)."""
+    global _bhav
+    if _bhav is not None:
+        return _bhav
+    out: dict = {}
+    for back in range(0, 10):
+        x = date.today() - pd.Timedelta(days=back)
+        if x.weekday() > 4:
+            continue
+        try:
+            r = requests.get("https://nsearchives.nseindia.com/products/content/"
+                             f"sec_bhavdata_full_{x:%d%m%Y}.csv", headers={"User-Agent": _UA}, timeout=30)
+            if r.status_code != 200:
+                continue
+            df = pd.read_csv(io.StringIO(r.text))
+            df.columns = [c.strip() for c in df.columns]
+            df["CLOSE_PRICE"] = pd.to_numeric(df["CLOSE_PRICE"], errors="coerce")
+            for sym, ser, close in zip(df["SYMBOL"].str.strip(), df["SERIES"].str.strip(), df["CLOSE_PRICE"]):
+                if close == close and sym not in out:
+                    out[sym] = {"close": float(close), "series": ser, "date": x}
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    if out:  # don't cache an empty result: try again next time
+        _bhav = out
+    return out
+
+
 def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) -> dict | None:
     """One overview row. yfinance only (dividends are split/bonus-adjusted, so they match today's price)."""
     t = yf_ticker(symbol)
+    errs: list[str] = []
     try:
         d = yf_dividends(symbol)
-    except Exception:  # noqa: BLE001  (yfinance raises odd internal errors for delisted tickers)
+    except Exception as e:  # noqa: BLE001  (yfinance raises odd internal errors for delisted tickers)
         d = pd.Series(dtype=float)
+        errs.append(str(e))
     try:
         info = t.info or {}
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         info = {}
+        errs.append(str(e))
     price = info.get("currentPrice") or info.get("regularMarketPrice")
     if not price:
         try:
             price = float(t.fast_info["last_price"])
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             price = None
-    if not price or price != price:
-        raise LookupError("No price on Yahoo Finance: the symbol is likely delisted, suspended, "
-                          "recently renamed, or not mapped to a .NS ticker")
+            errs.append(str(e))
+    if not price or price != price:  # Yahoo chart endpoint (less throttled than the quote page)
+        try:
+            h = t.history(period="5d")["Close"].dropna()
+            price = float(h.iloc[-1]) if len(h) else None
+        except Exception as e:  # noqa: BLE001
+            price = None
+            errs.append(str(e))
+    if not price or price != price:  # last resort: NSE's own end-of-day file
+        bc = bhavcopy().get(symbol)
+        if bc:
+            price = bc["close"]
+        elif any(_rate_limited(m) for m in errs):
+            raise RuntimeError("429 Yahoo Finance rate-limited the request")
+        else:
+            raise LookupError(
+                "Not in NSE's latest end-of-day file and no Yahoo price: delisted, suspended, "
+                "or no trades in the last session")
     today, cur = pd.Timestamp.today().normalize(), current_fy()
     per_fy = d.groupby(d.index.map(fiscal_year)).agg(["sum", "count"]) if len(d) else pd.DataFrame(columns=["sum", "count"])
     g = lambda y, c="sum": float(per_fy[c].get(y, 0.0))  # noqa: E731
@@ -475,7 +530,7 @@ def explain_failure(e: Exception) -> str:
         return str(e.args[0])
     msg = f"{type(e).__name__}: {e}"
     low = msg.lower()
-    if "too many requests" in low or "429" in low or "rate" in low:
+    if _rate_limited(msg):
         return "Yahoo Finance rate-limited the request (temporary: use Retry)"
     if "timed out" in low or "timeout" in low or "connection" in low:
         return "Network timeout reaching Yahoo Finance (temporary: use Retry)"
