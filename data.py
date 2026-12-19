@@ -307,6 +307,10 @@ def yield_band(y: float) -> str:
     return "High" if y > 8 else "Medium" if y >= 6 else "Low"
 
 
+BAND_LABEL = {"High": "🟢 High", "Medium": "🟡 Medium", "Low": "⚪ Low", "n/a": "n/a"}
+FREQ_NAME = {1: "Annual", 2: "Semi-annual", 3: "3x a year", 4: "Quarterly"}
+
+
 def period_start(label: str) -> pd.Timestamp | None:
     today = pd.Timestamp.today().normalize()
     return {"YTD": pd.Timestamp(today.year, 1, 1), "1Y": today - pd.DateOffset(years=1),
@@ -369,16 +373,88 @@ def screen_symbol(symbol: str) -> dict:
                 last_ex=d.index.max() if len(d) else pd.NaT)
 
 
-# ----------------------------------------------------- global market strip
-MARKETS = {"NASDAQ": "^IXIC", "Dow Jones": "^DJI", "S&P 500": "^GSPC", "Bitcoin": "BTC-USD"}
+# ------------------------------------------------------- symbol list + overview
+def all_symbols() -> pd.DataFrame:
+    """Every NSE-listed equity (EQ series) with face value. Falls back to Nifty 500."""
+    try:
+        r = requests.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+                         headers={"User-Agent": _UA}, timeout=30)
+        r.raise_for_status()
+        df = pd.read_csv(io.StringIO(r.text))
+        df.columns = [c.strip() for c in df.columns]
+        df = df[df["SERIES"].str.strip() == "EQ"]
+        out = df.rename(columns={"SYMBOL": "symbol", "NAME OF COMPANY": "company", "FACE VALUE": "face_value"})
+        return out[["symbol", "company", "face_value"]].sort_values("symbol").reset_index(drop=True)
+    except Exception:  # noqa: BLE001
+        u = index_universe("Nifty 500")
+        u["face_value"] = np.nan
+        return u[["symbol", "company", "face_value"]].sort_values("symbol").reset_index(drop=True)
 
 
-def market_strip() -> pd.DataFrame:
-    out = []
-    for name, tk in MARKETS.items():
+def _tags(r: dict) -> str:
+    t = []
+    if r["yield_pct"] == r["yield_pct"] and r["yield_pct"] > 8:
+        t.append("🟢 High yield")
+    if r["paid_last5"] == 5:
+        t.append("🔁 Pays every year")
+    if r["yoy_pct"] == r["yoy_pct"] and r["yoy_pct"] > 10 and r["cagr5"] == r["cagr5"] and r["cagr5"] > 0:
+        t.append("📈 Growing")
+    if r["yoy_pct"] == r["yoy_pct"] and r["yoy_pct"] < -20:
+        t.append("⚠️ Cut")
+    if r["paid_last5"] <= 2 and r["ttm_dps"] > 0:
+        t.append("🆕 Irregular")
+    return "  ".join(t)
+
+
+def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) -> dict | None:
+    """One overview row. yfinance only (dividends are split/bonus-adjusted, so they match today's price)."""
+    t = yf_ticker(symbol)
+    d = yf_dividends(symbol)
+    try:
+        info = t.info or {}
+    except Exception:  # noqa: BLE001
+        info = {}
+    price = info.get("currentPrice") or info.get("regularMarketPrice")
+    if not price:
         try:
-            h = yf.Ticker(tk).history(period="5d")["Close"].dropna()
-            out.append(dict(name=name, last=float(h.iloc[-1]), chg=float(h.iloc[-1] / h.iloc[-2] - 1) * 100))
+            price = float(t.fast_info["last_price"])
         except Exception:  # noqa: BLE001
-            out.append(dict(name=name, last=np.nan, chg=np.nan))
-    return pd.DataFrame(out)
+            return None
+    today, cur = pd.Timestamp.today().normalize(), current_fy()
+    per_fy = d.groupby(d.index.map(fiscal_year)).agg(["sum", "count"]) if len(d) else pd.DataFrame(columns=["sum", "count"])
+    g = lambda y, c="sum": float(per_fy[c].get(y, 0.0))  # noqa: E731
+    ttm = float(d[d.index > today - pd.Timedelta(days=365)].sum()) if len(d) else 0.0
+    last, prev = g(cur - 1), g(cur - 2)
+    yoy = (last / prev - 1) * 100 if last > 0 and prev > 0 else np.nan
+    base = g(cur - 6)
+    cagr5 = ((last / base) ** (1 / 5) - 1) * 100 if last > 0 and base > 0 else np.nan
+    streak = 0
+    while g(cur - 1 - streak) > 0:
+        streak += 1
+    spl = yf_splits(symbol)
+    fv = face_value if face_value == face_value else np.nan
+    row = dict(
+        symbol=symbol, sector=info.get("sector") or "", price=float(price), face_value=fv,
+        book_value=info.get("bookValue"), pb=info.get("priceToBook"), pe=info.get("trailingPE"),
+        ttm_dps=ttm, yield_pct=ttm / price * 100, last_fy_dps=last,
+        pct_fv=(last / fv * 100) if fv == fv and fv else np.nan, yoy_pct=yoy, cagr5=cagr5,
+        paid_last5=sum(1 for y in range(cur - 5, cur) if g(y) > 0), streak=streak,
+        pattern=FREQ_NAME.get(int(g(cur - 1, "count")), "-") if last > 0 else "-",
+        corp_events=len(spl), last_ex=d.index.max() if len(d) else pd.NaT,
+    )
+    row["band"] = yield_band(row["yield_pct"]) if ttm > 0 else "n/a"
+    row["highlights"] = _tags(row)
+    if deep:
+        import analysis as A
+        try:
+            f = A.fundamentals(symbol, float(price))
+            sdf = A.score_steps(f["latest"], "Financial" in f["sector"])
+            lab, p, n = A.fundamental_call(sdf)
+            row["fund_score"], row["fund_call"] = f"{p}/{n}", lab
+        except Exception:  # noqa: BLE001
+            row["fund_score"], row["fund_call"] = "", "n/a"
+        try:
+            row["tech_call"] = A.technicals(symbol)["rating"]["Overall"][0]
+        except Exception:  # noqa: BLE001
+            row["tech_call"] = "n/a"
+    return row

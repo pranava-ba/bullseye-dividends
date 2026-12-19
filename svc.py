@@ -43,11 +43,6 @@ def technicals(symbol: str) -> dict:
     return A.technicals(symbol)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def market_strip() -> pd.DataFrame:
-    return D.market_strip()
-
-
 @st.cache_data(ttl=86400, show_spinner=False)
 def universe(name: str) -> pd.DataFrame:
     return D.index_universe(name)
@@ -60,6 +55,26 @@ def screen(symbols: tuple[str, ...]) -> pd.DataFrame:
         for r in ex.map(_safe_screen, symbols):
             if r:
                 rows.append(r)
+    return pd.DataFrame(rows)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def all_symbols() -> pd.DataFrame:
+    return D.all_symbols()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def overview(symbols: tuple[str, ...], deep: bool) -> pd.DataFrame:
+    fv = dict(zip(all_symbols().symbol, all_symbols().face_value))
+
+    def one(sym):
+        try:
+            return D.summary_symbol(sym, fv.get(sym, float("nan")), deep)
+        except Exception:  # noqa: BLE001
+            return None
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rows = [r for r in ex.map(one, symbols) if r]
     return pd.DataFrame(rows)
 
 

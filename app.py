@@ -5,26 +5,39 @@ import svc
 
 st.set_page_config(page_title="Bullseye - Dividends & 7-Step Analysis", page_icon="🎯", layout="wide")
 
-# ---- global markets strip (NASDAQ, Dow Jones, S&P 500, BTC) -----------------
-try:
-    mk = svc.market_strip()
-    cols = st.columns(len(mk))
-    for c, r in zip(cols, mk.itertuples()):
-        c.metric(r.name, f"{r.last:,.0f}" if r.last == r.last else "n/a",
-                 f"{r.chg:+.2f}%" if r.chg == r.chg else None)
-except Exception:  # noqa: BLE001
-    st.caption("Global market strip unavailable right now.")
+st.markdown("""
+<style>
+  .block-container {padding-top: 2.2rem; max-width: 1250px;}
+  h1 {margin-bottom: .2rem;}
+  h3, h4 {margin-top: .4rem;}
+  [data-testid="stMetricValue"] {font-size: 1.55rem;}
+  [data-testid="stMetricLabel"] p {font-size: .82rem; opacity: .75;}
+</style>
+""", unsafe_allow_html=True)
 
-# ---- shared symbol box (same value on both pages) ---------------------------
-st.session_state.setdefault("symbol", "IOC")
+# ---- symbol dropdown (every NSE equity), shared by all pages -----------------
+syms = svc.all_symbols()
+names = dict(zip(syms.symbol, syms.company))
+options = list(syms.symbol)
+
+# pages ask to jump to a stock by setting _goto; applied before the widget is created
+if "_goto" in st.session_state:
+    st.session_state["symbol"] = st.session_state.pop("_goto")
+if st.session_state.get("symbol") not in names:
+    st.session_state["symbol"] = "IOC" if "IOC" in names else options[0]
+
 st.sidebar.title("🎯 Bullseye")
-st.sidebar.text_input("NSE symbol", key="symbol", help="e.g. IOC, RELIANCE, TCS, ITC, COALINDIA. "
-                      "Use the NSE ticker, not the company name.")
-st.sidebar.caption("Data: NSE corporate actions (dividends, splits, bonus, face value) and "
-                   "Yahoo Finance (prices, book value, financial statements). Prices can lag ~15 min.")
+st.sidebar.selectbox("Stock", options, key="symbol",
+                     format_func=lambda s: f"{s}  —  {names.get(s, '')}",
+                     help=f"All {len(options):,} NSE-listed equities. Click and type to search by ticker or name.")
+st.sidebar.caption("Used by the **Dividends** and **7-Step Analysis** pages.")
+st.sidebar.divider()
+st.sidebar.caption("Data: NSE corporate actions (dividends, splits, bonus, face value) and Yahoo Finance "
+                   "(prices, book value, statements). Prices can lag ~15 min.")
 
 pg = st.navigation([
-    st.Page("views/dividends.py", title="Dividends", icon="💰", default=True),
+    st.Page("views/overview.py", title="Overview", icon="🏠", default=True),
+    st.Page("views/dividends.py", title="Dividends", icon="💰"),
     st.Page("views/seven_step.py", title="7-Step Analysis", icon="📊"),
 ])
 pg.run()
