@@ -481,6 +481,13 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
             raise LookupError(
                 "Not in NSE's latest end-of-day file and no Yahoo price: delisted, suspended, "
                 "or no trades in the last session")
+    if d.empty:  # Yahoo empty or throttled: fall back to NSE's own dividend records (split/bonus-adjusted)
+        try:
+            dt = dividend_table(corporate_actions(symbol), pd.Series(dtype=float))
+            if len(dt):
+                d = dt.groupby("ex_date").adj_amount.sum().sort_index()
+        except Exception:  # noqa: BLE001
+            pass
     today, cur = pd.Timestamp.today().normalize(), current_fy()
     per_fy = d.groupby(d.index.map(fiscal_year)).agg(["sum", "count"]) if len(d) else pd.DataFrame(columns=["sum", "count"])
     g = lambda y, c="sum": float(per_fy[c].get(y, 0.0))  # noqa: E731

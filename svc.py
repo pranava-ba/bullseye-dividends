@@ -77,16 +77,19 @@ def overview(symbols: tuple[str, ...], deep: bool) -> tuple[pd.DataFrame, pd.Dat
 
     def one(sym):
         err = None
-        for attempt in range(2):  # one retry smooths over transient Yahoo hiccups
+        for attempt in range(3):  # retries with growing back-off ride out Yahoo throttling
             try:
                 return D.summary_symbol(sym, fv.get(sym, float("nan")), deep), None
+            except LookupError as e:  # genuinely no price: retrying won't help
+                err = e
+                break
             except Exception as e:  # noqa: BLE001
                 err = e
-                time.sleep(1.0)
+                time.sleep(2.0 * (attempt + 1))
         return None, D.explain_failure(err)
 
     rows, fails = [], []
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=5) as ex:
         for sym, (row, why) in zip(symbols, ex.map(one, symbols)):
             if row:
                 rows.append(row)
