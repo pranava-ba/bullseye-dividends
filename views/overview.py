@@ -19,24 +19,40 @@ def bg(rgb, a):
 
 
 # ------------------------------------------------------------------ controls
+UNIS = svc.UNIVERSES + ["All universes", "My picks"]
+ss = st.session_state
+
+
+def _quick(medium_plus: bool):
+    """Button callbacks: runs before the widgets are built, so it can set their values."""
+    ss["ov_uni"] = "All universes"
+    ss["ov_medplus"] = medium_plus
+    ss["ov_key"] = ("All universes", ss.get("ov_deep", False), ())
+
+
 with st.container(border=True):
+    q1, q2, _ = st.columns([1, 1.6, 2])
+    q1.button("🌐 All universes", on_click=_quick, args=(False,),
+              help="Loads every index list together (Nifty 50, Next 50, 100, 200 and 500, de-duplicated).")
+    q2.button("⭐ Medium & above yields, all universes", on_click=_quick, args=(True,),
+              help="Loads all universes and keeps only stocks yielding 6% or more.")
     c1, c2 = st.columns([1, 2])
-    uni = c1.selectbox("Universe", ["Nifty 50", "Nifty Next 50", "Nifty 100", "Nifty 200", "Nifty 500", "My picks"])
+    uni = c1.selectbox("Universe", UNIS, key="ov_uni")
     picks = ()
     if uni == "My picks":
         allsyms = svc.all_symbols()
         picks = tuple(c2.multiselect("Stocks", list(allsyms.symbol), default=["IOC", "ITC", "COALINDIA", "ONGC"],
                                      max_selections=150))
-    deep = st.checkbox("Also add 7-step and technical calls (several times slower)", value=False,
+    deep = st.checkbox("Also add 7-step and technical calls (several times slower)", value=False, key="ov_deep",
                        help="Adds fundamental score, fundamental call and technical rating columns.")
     key = (uni, deep, picks)
     go = st.button("Load / refresh table", type="primary")
-    if go or "ov_key" not in st.session_state:
-        st.session_state["ov_key"] = key
-    if st.session_state["ov_key"] != key:
+    if go or "ov_key" not in ss:
+        ss["ov_key"] = key
+    if ss["ov_key"] != key:
         st.info("Settings changed. Press **Load / refresh table** to apply.")
 
-uni, deep, picks = st.session_state["ov_key"]
+uni, deep, picks = ss["ov_key"]
 try:
     syms = tuple(picks) if uni == "My picks" else tuple(svc.universe(uni).symbol)
     if not syms:
@@ -45,12 +61,40 @@ try:
     if len(syms) > 100:
         st.caption(f"Loading {len(syms)} companies: the first run takes a couple of minutes, then it's cached for an hour.")
     with st.spinner(f"Loading {len(syms)} companies…"):
-        df = svc.overview(syms, deep)
-    meta = svc.universe(uni) if uni != "My picks" else svc.all_symbols().rename(columns={"company": "company"})
-    df = df.merge(meta[[c for c in ("symbol", "company", "industry") if c in meta.columns]], on="symbol", how="left")
+        df, fail = svc.overview(syms, deep)
+    retry = ss.get("ov_retry")
+    if retry and retry["key"] == ss["ov_key"]:  # earlier retry of failed stocks: merge in what it recovered
+        df = pd.concat([df, retry["df"]], ignore_index=True)
+        fail = retry["fail"]
+    meta = svc.universe(uni) if uni != "My picks" else svc.all_symbols()
+    cols_m = [c for c in ("symbol", "company", "industry") if c in meta.columns]
+    if len(df):
+        df = df.merge(meta[cols_m], on="symbol", how="left")
+    names = dict(zip(svc.all_symbols().symbol, svc.all_symbols().company))
+    names.update(dict(zip(meta.symbol, meta.company)))  # the index file knows names NSE's equity list lacks
+    fail["company"] = fail.symbol.map(names).fillna("(name not available)")
 except Exception as e:  # noqa: BLE001
     st.error(f"Could not load the table: {e}")
     st.stop()
+
+# ------------------------------------------------------------------ stocks we couldn't get
+if len(fail):
+    with st.expander(f"⚠️ {len(fail)} of {len(syms)} stocks could not be loaded", expanded=True):
+        by = fail.reason.value_counts().rename_axis("Reason").reset_index(name="Stocks")
+        st.dataframe(by, hide_index=True, use_container_width=True)
+        st.dataframe(fail[["symbol", "company", "reason"]].rename(columns={"symbol": "Symbol", "company": "Company", "reason": "Why"}),
+                     hide_index=True, use_container_width=True, height=min(60 + 36 * len(fail), 340))
+        if st.button("Retry these stocks"):
+            with st.spinner(f"Retrying {len(fail)} stocks…"):
+                rdf, rfail = svc.overview(tuple(fail.symbol), deep)
+            old = ss.get("ov_retry")
+            prev = old["df"] if old and old["key"] == ss["ov_key"] else pd.DataFrame()
+            ss["ov_retry"] = {"key": ss["ov_key"], "df": pd.concat([prev, rdf], ignore_index=True), "fail": rfail}
+            st.rerun()
+        st.caption("Temporary reasons (rate limit, timeout) usually clear on retry. 'No price' stocks are normally delisted, "
+                   "suspended or renamed, so retrying won't help.")
+else:
+    st.caption(f"✅ All {len(syms)} stocks loaded.")
 
 if df.empty:
     st.warning("No data came back. Try again in a moment.")
@@ -77,9 +121,13 @@ with st.container(border=True):
     bands = f3.multiselect("Yield band", ["High", "Medium", "Low"])
     min_y = f4.number_input("Min yield %", 0.0, 50.0, 0.0, 0.5)
     min_paid = f5.slider("FYs paid (of 5) ≥", 0, 5, 0)
-    only_pay = st.checkbox("Only companies that paid a dividend in the last 12 months", value=True)
+    o1, o2 = st.columns(2)
+    only_pay = o1.checkbox("Only companies that paid a dividend in the last 12 months", value=True)
+    med_plus = o2.checkbox("Medium & above yields only (6% or more)", key="ov_medplus")
 
 v = df.copy()
+if med_plus:
+    v = v[v.band.isin(["High", "Medium"])]
 if only_pay:
     v = v[v.ttm_dps > 0]
 if search:

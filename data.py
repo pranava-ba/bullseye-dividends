@@ -409,7 +409,10 @@ def _tags(r: dict) -> str:
 def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) -> dict | None:
     """One overview row. yfinance only (dividends are split/bonus-adjusted, so they match today's price)."""
     t = yf_ticker(symbol)
-    d = yf_dividends(symbol)
+    try:
+        d = yf_dividends(symbol)
+    except Exception:  # noqa: BLE001  (yfinance raises odd internal errors for delisted tickers)
+        d = pd.Series(dtype=float)
     try:
         info = t.info or {}
     except Exception:  # noqa: BLE001
@@ -419,7 +422,10 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
         try:
             price = float(t.fast_info["last_price"])
         except Exception:  # noqa: BLE001
-            return None
+            price = None
+    if not price or price != price:
+        raise LookupError("No price on Yahoo Finance: the symbol is likely delisted, suspended, "
+                          "recently renamed, or not mapped to a .NS ticker")
     today, cur = pd.Timestamp.today().normalize(), current_fy()
     per_fy = d.groupby(d.index.map(fiscal_year)).agg(["sum", "count"]) if len(d) else pd.DataFrame(columns=["sum", "count"])
     g = lambda y, c="sum": float(per_fy[c].get(y, 0.0))  # noqa: E731
@@ -431,7 +437,10 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
     streak = 0
     while g(cur - 1 - streak) > 0:
         streak += 1
-    spl = yf_splits(symbol)
+    try:
+        spl = yf_splits(symbol)
+    except Exception:  # noqa: BLE001
+        spl = pd.Series(dtype=float)
     fv = face_value if face_value == face_value else np.nan
     row = dict(
         symbol=symbol, sector=info.get("sector") or "", price=float(price), face_value=fv,
@@ -458,3 +467,16 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
         except Exception:  # noqa: BLE001
             row["tech_call"] = "n/a"
     return row
+
+
+def explain_failure(e: Exception) -> str:
+    """Plain-English reason for a failed load."""
+    if isinstance(e, LookupError):
+        return str(e.args[0])
+    msg = f"{type(e).__name__}: {e}"
+    low = msg.lower()
+    if "too many requests" in low or "429" in low or "rate" in low:
+        return "Yahoo Finance rate-limited the request (temporary: use Retry)"
+    if "timed out" in low or "timeout" in low or "connection" in low:
+        return "Network timeout reaching Yahoo Finance (temporary: use Retry)"
+    return msg[:160]
