@@ -69,8 +69,11 @@ def all_symbols() -> pd.DataFrame:
     return D.all_symbols()
 
 
+SCHEMA = 4  # bump when overview rows gain/lose columns: pass it as an argument: it is part of the cache key, so stale tables are never reused
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def overview(symbols: tuple[str, ...], deep: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
+def overview(symbols: tuple[str, ...], deep: bool, schema: int = SCHEMA) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(rows that loaded, failures with a reason for each)."""
     import time
     import upstox

@@ -63,7 +63,10 @@ try:
     if len(syms) > 100:
         st.caption(f"Loading {len(syms)} companies: the first run takes a couple of minutes, then it's cached for an hour.")
     with st.spinner(f"Loading {len(syms)} companies…"):
-        df, fail = svc.overview(syms, deep)
+        df, fail = svc.overview(syms, deep, svc.SCHEMA)
+    for _c in ("price_src", "sector_src", "bv_src", "pe_src"):  # belt and braces for older cached frames
+        if len(df) and _c not in df.columns:
+            df[_c] = "n/a"
     retry = ss.get("ov_retry")
     if retry and retry["key"] == ss["ov_key"]:  # earlier retry of failed stocks: merge in what it recovered
         df = pd.concat([df, retry["df"]], ignore_index=True)
@@ -88,7 +91,7 @@ if len(fail):
                      hide_index=True, use_container_width=True, height=min(60 + 36 * len(fail), 340))
         if st.button("Retry these stocks"):
             with st.spinner(f"Retrying {len(fail)} stocks…"):
-                rdf, rfail = svc.overview(tuple(fail.symbol), deep)
+                rdf, rfail = svc.overview(tuple(fail.symbol), deep, svc.SCHEMA)
             old = ss.get("ov_retry")
             prev = old["df"] if old and old["key"] == ss["ov_key"] else pd.DataFrame()
             ss["ov_retry"] = {"key": ss["ov_key"], "df": pd.concat([prev, rdf], ignore_index=True), "fail": rfail}
