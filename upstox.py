@@ -23,6 +23,7 @@ _INSTRUMENTS = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.
 _keys: dict | None = None
 _ltp: dict[str, tuple[float, float]] = {}     # symbol -> (price, fetched_at)
 _dead = False                                   # set after a 401: stop hammering with a bad token
+_state = {"ok": 0.0, "err": ""}                 # last successful call / last error, for the status badge
 LTP_TTL = 300
 
 
@@ -76,7 +77,9 @@ def prefetch(symbols) -> None:
         chunk = todo[i:i + 400]
         try:
             data = _get("/v2/market-quote/ltp", instrument_key=",".join(km[s] for s in chunk)).get("data", {})
-        except Exception:  # noqa: BLE001
+            _state["ok"], _state["err"] = time.time(), ""
+        except Exception as e:  # noqa: BLE001
+            _state["err"] = str(e)[:120]
             return
         by_key = {v.get("instrument_token"): v.get("last_price") for v in data.values()}
         for s in chunk:
@@ -110,3 +113,21 @@ def candles(symbol: str, days: int = 730) -> pd.DataFrame | None:
         return df.set_index("Date").sort_index()[["Open", "High", "Low", "Close", "Volume"]]
     except Exception:  # noqa: BLE001
         return None
+
+
+def status() -> tuple[str, str]:
+    """(level, text) for the sidebar badge: level is 'ok' | 'warn'."""
+    if token() is None:
+        return "warn", "Upstox: no token set. Prices come from NSE/Yahoo."
+    if _dead:
+        return "warn", "Upstox: token rejected (expired?). Prices come from NSE/Yahoo."
+    if _state["ok"]:
+        return "ok", "Upstox: live prices and candles."
+    if _state["err"]:
+        return "warn", f"Upstox: unreachable ({_state['err']}). Prices come from NSE/Yahoo."
+    try:  # nothing fetched yet this session: probe once with a liquid stock
+        prefetch(["TCS"])
+    except Exception:  # noqa: BLE001
+        pass
+    return ("ok", "Upstox: live prices and candles.") if _state["ok"] else (
+        "warn", f"Upstox: unreachable ({_state['err'] or 'no response'}). Prices come from NSE/Yahoo.")

@@ -42,6 +42,13 @@ st.sidebar.selectbox("Stock", options, key="symbol",
                      help=f"All {len(options):,} NSE-listed equities. Click and type to search by ticker or name.")
 st.sidebar.caption("Used by the **Dividends** and **7-Step Analysis** pages.")
 st.sidebar.divider()
+import data as _D  # noqa: E402
+
+_lvl, _txt = upstox.status()
+(st.sidebar.success if _lvl == "ok" else st.sidebar.warning)(_txt, icon="🟢" if _lvl == "ok" else "🟠")
+if _D._yahoo_quote_blocked():
+    st.sidebar.warning("Yahoo's quote service is blocking this server: sector, book value and P/E use NSE where possible.",
+                       icon="🟠")
 st.sidebar.caption("Data: NSE corporate actions (dividends, splits, bonus, face value), Upstox (prices, candles) and Yahoo Finance "
                    "(prices, book value, statements). Prices can lag ~15 min.")
 

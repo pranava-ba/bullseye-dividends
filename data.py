@@ -168,14 +168,33 @@ def yf_splits(symbol: str) -> pd.Series:
     return s
 
 
-def reconcile_price(symbol: str, yahoo_price) -> float | None:
-    """Price to show.  When sources disagree, Upstox wins: Upstox's live price first, then (Yahoo vs NSE's official
+_yq_fail, _yq_until = 0, 0.0
+
+
+def _note_yahoo_error(msg: str) -> None:
+    """Yahoo's quote endpoint 401s ("Invalid Crumb") from cloud IPs.  After a few, stop asking for 10 minutes."""
+    global _yq_fail, _yq_until
+    low = msg.lower()
+    if "401" in low or "crumb" in low or "unauthorized" in low or _rate_limited(msg):
+        _yq_fail += 1
+        if _yq_fail >= 5:
+            import time
+            _yq_until, _yq_fail = time.time() + 600, 0
+
+
+def _yahoo_quote_blocked() -> bool:
+    import time
+    return time.time() < _yq_until
+
+
+def reconcile_price_src(symbol: str, yahoo_price) -> tuple[float | None, str]:
+    """(price, source).  When sources disagree, Upstox wins: Upstox's live price first, then (Yahoo vs NSE's official
     close) -- Yahoo's quote can be stale on illiquid names/REITs (BIRET carried a 2024 price), so Yahoo is kept only
     when within 4% of NSE's close."""
     import upstox
     up = upstox.last_price(symbol)
     if up:
-        return up
+        return up, "Upstox"
     ref = bhavcopy().get(symbol)
     try:
         yp = float(yahoo_price) if yahoo_price is not None else None
@@ -184,10 +203,14 @@ def reconcile_price(symbol: str, yahoo_price) -> float | None:
     if yp is not None and yp != yp:
         yp = None
     if ref is None:
-        return yp
+        return yp, ("Yahoo" if yp else "unavailable")
     if yp is None or abs(yp / ref["close"] - 1) > 0.04:
-        return ref["close"]
-    return yp
+        return ref["close"], f"NSE close {ref['date']:%d %b}"
+    return yp, "Yahoo"
+
+
+def reconcile_price(symbol: str, yahoo_price) -> float | None:
+    return reconcile_price_src(symbol, yahoo_price)[0]
 
 
 def quote(symbol: str) -> dict:
@@ -563,16 +586,19 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
     except Exception as e:  # noqa: BLE001  (yfinance raises odd internal errors for delisted tickers)
         d = pd.Series(dtype=float)
         errs.append(str(e))
-    try:
-        info = t.info or {}
-    except Exception as e:  # noqa: BLE001
-        info = {}
-        errs.append(str(e))
+    info = {}
+    if not _yahoo_quote_blocked():
+        try:
+            info = t.info or {}
+        except Exception as e:  # noqa: BLE001
+            _note_yahoo_error(str(e))
+            errs.append(str(e))
     price = info.get("currentPrice") or info.get("regularMarketPrice")
-    if not price:
+    if not price and not _yahoo_quote_blocked():
         try:
             price = float(t.fast_info["last_price"])
         except Exception as e:  # noqa: BLE001
+            _note_yahoo_error(str(e))
             price = None
             errs.append(str(e))
     if not price or price != price:  # Yahoo chart endpoint (less throttled than the quote page)
@@ -582,7 +608,7 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
         except Exception as e:  # noqa: BLE001
             price = None
             errs.append(str(e))
-    price = reconcile_price(symbol, price)  # also replaces a stale Yahoo quote with NSE's official close
+    price, price_src = reconcile_price_src(symbol, price)  # Upstox first; replaces a stale Yahoo quote
     if not price or price != price:
         if any(_rate_limited(m) for m in errs):
             raise RuntimeError("429 Yahoo Finance rate-limited the request")
@@ -623,7 +649,7 @@ def summary_symbol(symbol: str, face_value: float = np.nan, deep: bool = False) 
             pe = float(price) / eps if eps and eps > 0 else None
             pe_src = f"NSE {nf['fy']} filing" if pe else "unavailable"
     row = dict(
-        symbol=symbol, sector=sector, price=float(price), face_value=fv,
+        symbol=symbol, sector=sector, price=float(price), price_src=price_src, face_value=fv,
         book_value=bv, pb=pb, pe=pe, sector_src=sector_src, bv_src=bv_src, pe_src=pe_src,
         ttm_dps=ttm, yield_pct=ttm / price * 100, last_fy_dps=last,
         pct_fv=(last / fv * 100) if fv == fv and fv else np.nan, yoy_pct=yoy, cagr5=cagr5,

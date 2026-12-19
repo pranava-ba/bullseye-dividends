@@ -144,7 +144,7 @@ v = v[(v.yield_pct.fillna(0) >= min_y) & (v.paid_last5 >= min_paid)].sort_values
 st.markdown(f"**{len(v)}** of {len(df)} companies shown")
 
 # ------------------------------------------------------------------ the table
-cols = ["symbol", "company", "price", "yield_pct", "band", "ttm_dps", "last_fy_dps", "pct_fv", "yoy_pct", "cagr5",
+cols = ["symbol", "company", "price", "price_src", "yield_pct", "band", "ttm_dps", "last_fy_dps", "pct_fv", "yoy_pct", "cagr5",
         "paid_last5", "streak", "pattern", "highlights", "face_value", "book_value", "pb", "pe", "corp_events", "last_ex", "sector"]
 if deep:
     cols += ["fund_score", "fund_call", "tech_call"]
@@ -171,6 +171,10 @@ def style(sub: pd.DataFrame) -> pd.DataFrame:
             s.at[i, "pb"] = bg(GREEN, 0.3)
         if r.pe == r.pe and r.pe and 0 < r.pe < 15:
             s.at[i, "pe"] = bg(GREEN, 0.3)
+        ps = str(r.get("price_src", "Upstox"))
+        if ps != "Upstox":  # price did not come from Upstox: amber (NSE close / Yahoo), red (none)
+            s.at[i, "price"] = bg(RED if ps == "unavailable" else AMBER, 0.25)
+            s.at[i, "price_src"] = bg(RED if ps == "unavailable" else AMBER, 0.25)
         for c, sc in SRC.items():
             src = str(r.get(sc, "Yahoo"))
             if src == "unavailable":
@@ -189,7 +193,7 @@ fmt = {"price": "₹{:,.2f}", "face_value": "₹{:,.0f}", "book_value": "₹{:,.
        "yoy_pct": "{:+.1f}%", "cagr5": "{:+.1f}%", "streak": "{:.0f} FYs", "paid_last5": "{:.0f} / 5",
        "last_ex": "{:%d %b %Y}"}
 sty = t.style.apply(style, axis=None).format(fmt, na_rep="–").format(fmt, na_rep=NA, subset=["book_value", "pb", "pe"])
-labels = {"symbol": "Symbol", "company": "Company", "sector": "Sector", "price": "Price (LTP)", "face_value": "Face value",
+labels = {"symbol": "Symbol", "company": "Company", "sector": "Sector", "price": "Price (LTP)", "price_src": "Price source", "face_value": "Face value",
           "book_value": "Book value", "pb": "P/B", "pe": "P/E", "ttm_dps": "Dividend 12m", "yield_pct": "Yield",
           "band": "Band", "last_fy_dps": "Last FY dividend", "pct_fv": "% of face value", "yoy_pct": "YoY",
           "cagr5": "5-yr growth", "paid_last5": "FYs paid", "streak": "Streak", "pattern": "Pattern",
@@ -204,6 +208,8 @@ event = st.dataframe(sty, hide_index=True, use_container_width=True, height=min(
                      column_config=cc, on_select="rerun", selection_mode="single-row", key="ov_table")
 st.caption("🟢 yield > 8% · 🟡 6-8% · ⚪ below 6% | green/red cells = rising/cut dividend | P/B < 1 and P/E < 15 shaded green | "
            "Click a row's left edge to select it.")
+st.caption("Price source: Upstox (live) is the default; 🟧 amber = NSE's last close or Yahoo was used because Upstox "
+           "had no price (or is unavailable).")
 st.caption("Fundamentals source: plain = Yahoo Finance · 🟦 blue = filled from NSE (index file, or the last annual filing, "
            "so it can lag) · 🟥 red **⚠ n/a** = not available from Yahoo or NSE (typical for REITs/InvITs and some banks).")
 
